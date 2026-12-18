@@ -89,7 +89,7 @@ FUNPAY_USER_AGENT=сюда_user-agent_браузера
 
 ## Локальный запуск (для проверки)
 
-Нужен Python 3.11+.
+Нужен Python 3.10+ (на сервере Beget сейчас Python 3.10.12; aiogram закреплён на 3.31.0, поэтому проект работает и на 3.10, и на более новых версиях).
 
 ```bash
 python -m pip install -r requirements.txt
