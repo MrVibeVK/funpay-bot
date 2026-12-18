@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from funpaybotengine.types import MessageType, SubcategoryType
+
+from app.db import Database
+from app.funpay_service import FunPayService
+from tests.helpers import FakeBot, FakeMessage, FakeNotifier
+
+
+def make_service(config, db: Database, bot: FakeBot | None = None):
+    if bot is None:
+        bot = FakeBot()
+    notifier = FakeNotifier()
+    service = FunPayService(config, db, notifier)
+    service._bot = bot
+    service._ready = True
+    return service, bot, notifier
+
+
+@pytest.mark.asyncio
+async def test_auto_reply_is_sent_once_and_messages_are_forwarded(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+
+    await service._handle_message(FakeMessage(1, "Привет, нужен ресурспак"))
+    assert len(bot.sent) == 1
+    assert "автоответчику" in bot.sent[0]["text"]
+    assert any("BuyerNick" in text and "Привет" in text for text, _ in notifier.texts)
+
+    await service._handle_message(FakeMessage(2, "Ещё вопрос"))
+    # Автоответ уже был — второго быть не должно, но сообщение переслано.
+    assert len(bot.sent) == 1
+    assert len([1 for text, _ in notifier.texts if "BuyerNick" in text]) == 2
+
+
+@pytest.mark.asyncio
+async def test_owner_activity_suppresses_auto_reply(config, db) -> None:
+    config = replace(config, auto_reply_cooldown_seconds=0)
+    service, bot, _ = make_service(config, db)
+    db.update_chat_state(555, last_owner_message_at=time.time())
+
+    await service._handle_message(FakeMessage(3, "Здравствуйте"))
+    assert bot.sent == []
+
+
+@pytest.mark.asyncio
+async def test_human_command_notifies_owner_and_replies(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+
+    await service._handle_message(FakeMessage(10, "/человек"))
+
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["text"] == config.human_buyer_text
+    assert any("зовёт вас в чат" in text for text, _ in notifier.texts)
+
+
+@pytest.mark.asyncio
+async def test_tz_flow(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+
+    await service._handle_message(FakeMessage(20, "/ТЗ"))
+    assert bot.sent[-1]["text"] == config.tz_start_text
+    assert db.get_chat_state(555).tz_mode == "waiting"
+
+    await service._handle_message(FakeMessage(21, "Нужен ресурспак 16x, стиль PvP"))
+    assert bot.sent[-1]["text"] == config.tz_accepted_text
+    assert db.get_chat_state(555).tz_mode == "collecting"
+    assert db.get_chat_state(555).tz_confirmed is True
+    assert any("📝 ТЗ от BuyerNick" in text for text, _ in notifier.texts)
+
+    sent_before = len(bot.sent)
+    await service._handle_message(FakeMessage(22, "Ещё референс: тёмные мечи"))
+    assert len(bot.sent) == sent_before, "Дополнение ТЗ не должно снова подтверждаться"
+    assert any("ТЗ (дополнение)" in text for text, _ in notifier.texts)
+
+    await service._handle_message(FakeMessage(23, "/готово"))
+    assert bot.sent[-1]["text"] == config.tz_done_text
+    assert db.get_chat_state(555).tz_mode is None
+    assert any("завершил(а) отправку ТЗ" in text for text, _ in notifier.texts)
+
+
+@pytest.mark.asyncio
+async def test_tz_command_with_payload_confirms_immediately(config, db) -> None:
+    service, bot, _ = make_service(config, db)
+
+    await service._handle_message(FakeMessage(30, "/ТЗ: нужен пак 32x"))
+
+    assert bot.sent[-1]["text"] == config.tz_accepted_text
+    assert db.get_chat_state(555).tz_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_headingless_message_uses_last_sender(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    db.update_chat_state(555, last_sender="owner")
+    await service._handle_message(FakeMessage(40, "Продолжаю ответ", sender_id=None))
+    assert bot.sent == []
+    assert notifier.texts == []
+
+    # Сообщение покупателя без heading после покупательского heading.
+    db.update_chat_state(555, last_sender="buyer")
+    await service._handle_message(FakeMessage(41, "Сообщение покупателя", sender_id=None))
+    assert any("Сообщение покупателя" in text for text, _ in notifier.texts)
+
+
+@pytest.mark.asyncio
+async def test_new_sale_sends_order_instructions(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    preview = SimpleNamespace(
+        title="Ресурспак 32x",
+        counterparty=SimpleNamespace(username="BuyerNick"),
+    )
+    event = SimpleNamespace(
+        message=FakeMessage(
+            50,
+            None,
+            meta_type=MessageType.NEW_ORDER,
+            sender_id=None,
+            order_id="ORDER-1",
+            buyer_username="BuyerNick",
+            order_desc="Ресурспак 32x",
+        ),
+        get_order_preview=AsyncMock(return_value=preview),
+    )
+
+    await service._handle_new_sale(event)
+
+    assert any("Новый оплаченный заказ" in text for text, _ in notifier.texts)
+    assert len(bot.sent) == 1
+    assert "BuyerNick" in bot.sent[0]["text"]
+    assert "Ресурспак 32x" in bot.sent[0]["text"]
+    assert "принят в работу" in bot.sent[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_raise_lots_groups_subcategories_by_category(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    bot._profile_page = SimpleNamespace(
+        offers={
+            SubcategoryType.OFFERS: {
+                101: (object(),),
+                102: (object(),),
+                103: (object(),),
+            }
+        }
+    )
+    bot._categories = [
+        SimpleNamespace(
+            id=5,
+            full_name="Minecraft",
+            subcategories=[
+                SimpleNamespace(id=101, type=SubcategoryType.OFFERS),
+                SimpleNamespace(id=102, type=SubcategoryType.OFFERS),
+            ],
+        ),
+        SimpleNamespace(
+            id=6,
+            full_name="Minecraft (другая)",
+            subcategories=[SimpleNamespace(id=103, type=SubcategoryType.OFFERS)],
+        ),
+    ]
+
+    result = await service._raise_all_lots()
+
+    assert sorted(bot.raise_calls) == sorted([(5, (101, 102)), (6, (103,))])
+    assert "Minecraft" in result
+
+
+@pytest.mark.asyncio
+async def test_real_dispatcher_is_constructed(config, db) -> None:
+    service = FunPayService(replace(config, funpay_golden_key="dummy-key"), db, FakeNotifier())
+    assert service.bot is not None
+    assert service._dispatcher is not None
