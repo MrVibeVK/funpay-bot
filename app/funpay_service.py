@@ -16,7 +16,7 @@ import aiohttp
 from funpaybotengine import Bot as FunPayBot
 from funpaybotengine import Dispatcher as FunPayDispatcher
 from funpaybotengine.dispatching.events import NewSaleEvent
-from funpaybotengine.exceptions import UnauthorizedError
+from funpaybotengine.exceptions import BotUnauthenticatedError, UnauthorizedError
 from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import Message, MessageType, SubcategoryType
 
@@ -51,6 +51,7 @@ class FunPayService:
         self._event_lock = asyncio.Lock()
         self._raise_lock = asyncio.Lock()
         self._last_error_notice_at = 0.0
+        self._outage_notified = False
         self._missing_key_notified = False
 
         if config.funpay_golden_key:
@@ -88,20 +89,12 @@ class FunPayService:
         @dp.on_unauthenticated()
         async def on_unauthenticated(delay: float | None = None) -> None:  # noqa: ANN202
             self._ready = False
-            await self._notify_error(
-                texts.NOTIFY_FUNPAY_UNAUTHORIZED,
-                cooldown=300,
-            )
+            await self._notify_connection_lost(unauthorized=True)
 
         @dp.on_authenticated()
         async def on_authenticated() -> None:  # noqa: ANN202
-            was_ready = self._ready
             self._ready = True
-            if not was_ready:
-                await self.notifier.notify_text(
-                    "✅ FunPay: авторизация восстановлена.",
-                    with_keyboard=False,
-                )
+            await self._notify_connection_restored()
 
         return dp
 
@@ -168,6 +161,7 @@ class FunPayService:
                     self._bot.userid if self.funpay_username else "?",
                 )
                 self._ready = True
+                await self._notify_connection_restored()
                 await self._bot.listen_events(self._dispatcher, config=runner_config)
             except asyncio.CancelledError:
                 raise
@@ -199,23 +193,54 @@ class FunPayService:
             with contextlib.suppress(RuntimeError):
                 await self._bot.stop_listening()
 
+    @staticmethod
+    def _is_auth_error(exc: Exception) -> bool:
+        return (
+            isinstance(exc, (UnauthorizedError, BotUnauthenticatedError))
+            or "Unauthorized" in type(exc).__name__
+            or "Unauthenticated" in type(exc).__name__
+        )
+
     async def _notify_connection_error(self, exc: Exception) -> None:
-        if isinstance(exc, UnauthorizedError) or "Unauthorized" in type(exc).__name__:
-            text = (
-                "⚠️ FunPay: не удалось авторизоваться по FUNPAY_GOLDEN_KEY.\n"
-                "Проверьте, что ключ свежий и FUNPAY_USER_AGENT совпадает с браузером, "
-                "из которого взят golden_key.\n"
-                f"Ошибка: {_short_error(exc)}"
-            )
+        await self._notify_connection_lost(exc)
+
+    async def _notify_connection_lost(
+        self,
+        exc: Exception | None = None,
+        *,
+        unauthorized: bool = False,
+    ) -> None:
+        """Сообщить о потере связи один раз до её восстановления."""
+        if self._outage_notified:
+            logger.info("Уведомление о потере связи уже было отправлено — повтор пропущен")
+            return
+        if unauthorized or (exc is not None and self._is_auth_error(exc)):
+            reason = "FunPay не принял golden_key — сессия устарела или была заменена."
         else:
-            text = (
-                "⚠️ FunPay: ошибка подключения. "
-                "Проверьте интернет/прокси и переменные окружения.\n"
-                f"Ошибка: {_short_error(exc)}"
-            )
-        await self._notify_error(text, cooldown=300)
+            reason = "Не удалось подключиться к FunPay. Проверьте интернет/прокси."
+        text = texts.NOTIFY_FUNPAY_LOST.format(reason=reason)
+        if exc is not None:
+            text = f"{text}\nОшибка: {_short_error(exc)}"
+        self._outage_notified = True
+        try:
+            await self.notifier.notify_text(text, with_keyboard=False)
+        except Exception:
+            logger.exception("Не удалось отправить уведомление о потере связи FunPay")
+
+    async def _notify_connection_restored(self) -> None:
+        """Сообщить о восстановлении связи один раз после потери."""
+        if not self._outage_notified:
+            return
+        self._outage_notified = False
+        try:
+            await self.notifier.notify_text(texts.NOTIFY_FUNPAY_RECOVERED, with_keyboard=False)
+        except Exception:
+            logger.exception("Не удалось отправить уведомление о восстановлении связи FunPay")
 
     async def _notify_error(self, text: str, cooldown: float = 60.0) -> None:
+        if self._outage_notified:
+            logger.info("Уведомление об ошибке подавлено: связь FunPay не восстановлена")
+            return
         now = time.time()
         if now - self._last_error_notice_at < cooldown:
             logger.info("Уведомление об ошибке подавлено (cooldown): %s", text)
@@ -229,11 +254,9 @@ class FunPayService:
             type(on_event).__name__ if on_event is not None else "unknown",
             exc_info=exception,
         )
-        if isinstance(exception, UnauthorizedError):
-            await self._notify_error(
-                f"{texts.NOTIFY_FUNPAY_UNAUTHORIZED}\n{_short_error(exception)}",
-                cooldown=300,
-            )
+        if self._is_auth_error(exception):
+            self._ready = False
+            await self._notify_connection_lost(exception)
         else:
             await self._notify_error(
                 texts.NOTIFY_FUNPAY_ERROR.format(error=_short_error(exception)),

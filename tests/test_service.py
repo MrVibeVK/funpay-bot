@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from funpaybotengine.exceptions import BotUnauthenticatedError
 from funpaybotengine.types import MessageType, SubcategoryType
 
 from app.db import Database
@@ -169,6 +170,39 @@ async def test_raise_lots_groups_subcategories_by_category(config, db) -> None:
 
     assert sorted(bot.raise_calls) == sorted([(5, (101, 102)), (6, (103,))])
     assert "Minecraft" in result
+
+
+@pytest.mark.asyncio
+async def test_connection_loss_is_notified_once_until_recovery(config, db) -> None:
+    service, _, notifier = make_service(config, db)
+    exc = BotUnauthenticatedError()
+
+    await service._notify_connection_error(exc)
+    await service._notify_connection_error(exc)
+    await service._notify_error("ещё одна ошибка")
+
+    assert len(notifier.texts) == 1
+    assert "связь с аккаунтом потеряна" in notifier.texts[0][0]
+    assert "golden_key" in notifier.texts[0][0]
+
+    await service._notify_connection_restored()
+    await service._notify_connection_restored()
+    assert len(notifier.texts) == 2
+    assert "связь восстановлена" in notifier.texts[1][0]
+
+    await service._notify_connection_error(exc)
+    assert len(notifier.texts) == 3
+
+
+@pytest.mark.asyncio
+async def test_network_error_is_notified_once_per_outage(config, db) -> None:
+    service, _, notifier = make_service(config, db)
+
+    await service._notify_connection_error(ConnectionError("network down"))
+    await service._notify_connection_error(ConnectionError("network down"))
+
+    assert len(notifier.texts) == 1
+    assert "Не удалось подключиться к FunPay" in notifier.texts[0][0]
 
 
 @pytest.mark.asyncio

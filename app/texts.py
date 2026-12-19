@@ -76,6 +76,13 @@ NOTIFY_FUNPAY_UNAUTHORIZED = (
     "⚠️ FunPay: потеряна авторизация. Проверьте FUNPAY_GOLDEN_KEY "
     "(и при необходимости FUNPAY_USER_AGENT)."
 )
+NOTIFY_FUNPAY_LOST = (
+    "⚠️ FunPay: связь с аккаунтом потеряна.\n"
+    "{reason}\n\n"
+    "Бот продолжит попытки подключения автоматически. "
+    "Пока связь не восстановится, повторных сообщений об ошибке не будет."
+)
+NOTIFY_FUNPAY_RECOVERED = "✅ FunPay: связь восстановлена."
 NOTIFY_FUNPAY_ERROR = "⚠️ Ошибка FunPay: {error}"
 
 # --- Команды владельца в Telegram -----------------------------------------
