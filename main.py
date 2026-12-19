@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import signal
 import sys
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -48,6 +51,18 @@ def setup_logging(level: str, secrets: tuple[str, ...] = ()) -> None:
     # Не логируем содержимое HTTP-запросов (там могут быть идентификаторы сессий).
     logging.getLogger("aiogram").setLevel(logging.WARNING)
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
+
+async def _watch_restart_request(path: Path) -> None:
+    """Завершить процесс по файлу restart.request, чтобы watchdog поднял новый."""
+    while True:
+        if path.exists():
+            with contextlib.suppress(OSError):
+                path.unlink()
+            logger.info("Получен restart.request — перезапускаю процесс")
+            os.kill(os.getpid(), signal.SIGINT)
+            return
+        await asyncio.sleep(1.0)
 
 
 async def _startup_notice(notifier: TelegramNotifier, config: Config) -> None:
@@ -102,6 +117,7 @@ async def run() -> None:
     fp_task: asyncio.Task[None] | None = None
     scheduler_task: asyncio.Task[None] | None = None
     startup_task: asyncio.Task[None] | None = None
+    restart_task: asyncio.Task[None] | None = None
     stop_event = asyncio.Event()
 
     try:
@@ -140,10 +156,18 @@ async def run() -> None:
                 name="funpay-daily-raise",
             )
         startup_task = asyncio.create_task(_startup_notice(notifier, config), name="startup-notice")
+        restart_task = asyncio.create_task(
+            _watch_restart_request(Path(__file__).resolve().parent / "restart.request"),
+            name="restart-watcher",
+        )
 
         await tg_dp.start_polling(tg_bot, handle_signals=True)
     finally:
         stop_event.set()
+        if restart_task is not None and not restart_task.done():
+            restart_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await restart_task
         if startup_task is not None and not startup_task.done():
             startup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
