@@ -38,6 +38,50 @@ class FunPayNotConnected(RuntimeError):
     """FunPay-клиент ещё не авторизован."""
 
 
+_RUNNER_FAILED_MESSAGE = "Failed to collect events"
+_RUNNER_RECOVERED_MESSAGE = "Connection established. Continuing collecting events."
+
+
+def _runner_log_action(message: str) -> str | None:
+    """Определить, означает ли сообщение лога runner'а потерю/восстановление связи."""
+    if _RUNNER_FAILED_MESSAGE in message:
+        return "down"
+    if _RUNNER_RECOVERED_MESSAGE in message:
+        return "up"
+    return None
+
+
+class _RunnerOutageLogHandler(logging.Handler):
+    """Ловит сетевые сбои внутри runner'а: без этого они видны только в логах.
+
+    Runner сам ретраит сетевые ошибки и не отдаёт их как события, поэтому
+    уведомление владельцу делаем по его логу. Повторы гасит FunPayService.
+    """
+
+    def __init__(self, service: "FunPayService") -> None:
+        super().__init__(level=logging.WARNING)
+        self._service = service
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            action = _runner_log_action(record.getMessage())
+            if action is None:
+                return
+            coro = (
+                self._service._notify_connection_lost()
+                if action == "down"
+                else self._service._notify_connection_restored()
+            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                coro.close()
+                return
+            loop.create_task(coro, name=f"funpay-outage-{action}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class FunPayService:
     def __init__(self, config: Config, db: Database, notifier: TelegramNotifier) -> None:
         self.config = config
@@ -51,7 +95,9 @@ class FunPayService:
         self._event_lock = asyncio.Lock()
         self._raise_lock = asyncio.Lock()
         self._last_error_notice_at = 0.0
-        self._outage_notified = False
+        # Флаг хранится в БД: если процесс перезапустится во время аварии,
+        # владелец не получит повторное сообщение.
+        self._outage_notified = self.db.get_kv("funpay_outage_notified") == "1"
         self._missing_key_notified = False
 
         if config.funpay_golden_key:
@@ -147,44 +193,50 @@ class FunPayService:
             interval=self.config.funpay_poll_interval,
             on_unauthenticated_error_policy="event",
         )
+        runner_log = logging.getLogger("funpaybotengine.runner")
+        monitor = _RunnerOutageLogHandler(self)
+        runner_log.addHandler(monitor)
 
         # Повторяем инициализацию/прослушивание при сбоях сети, чтобы бот
         # восстановился сам, без ручного перезапуска.
-        while not self._stop_event.is_set():
-            try:
-                await self._bot.update()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    await self._bot.update()
+                    if self._stop_event.is_set():
+                        break
+                    logger.info(
+                        "FunPay подключён: username=%s user_id=%s",
+                        self.funpay_username,
+                        self._bot.userid if self.funpay_username else "?",
+                    )
+                    self._ready = True
+                    await self._notify_connection_restored()
+                    await self._bot.listen_events(self._dispatcher, config=runner_config)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Ошибка FunPay-сервиса")
+                    self._ready = False
+                    if self._stop_event.is_set():
+                        break
+                    # listen_events сам обрабатывает большинство сетевых ошибок;
+                    # сюда попадают в основном критические сбои.
+                    await self._notify_connection_error(exc)
+                    if await self._wait_or_stop(60):
+                        break
+                    continue
+                finally:
+                    self._ready = False
+
+                # listen_events завершился без исключения.
                 if self._stop_event.is_set():
                     break
-                logger.info(
-                    "FunPay подключён: username=%s user_id=%s",
-                    self.funpay_username,
-                    self._bot.userid if self.funpay_username else "?",
-                )
-                self._ready = True
-                await self._notify_connection_restored()
-                await self._bot.listen_events(self._dispatcher, config=runner_config)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Ошибка FunPay-сервиса")
-                self._ready = False
-                if self._stop_event.is_set():
-                    break
-                # listen_events сам обрабатывает большинство сетевых ошибок;
-                # сюда попадают в основном критические сбои.
-                await self._notify_connection_error(exc)
+                # Если прослушивание неожиданно завершилось — перезапускаем через минуту.
                 if await self._wait_or_stop(60):
                     break
-                continue
-            finally:
-                self._ready = False
-
-            # listen_events завершился без исключения.
-            if self._stop_event.is_set():
-                break
-            # Если прослушивание неожиданно завершилось — перезапускаем через минуту.
-            if await self._wait_or_stop(60):
-                break
+        finally:
+            runner_log.removeHandler(monitor)
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -222,6 +274,8 @@ class FunPayService:
         if exc is not None:
             text = f"{text}\nОшибка: {_short_error(exc)}"
         self._outage_notified = True
+        with contextlib.suppress(Exception):
+            self.db.set_kv("funpay_outage_notified", "1")
         try:
             await self.notifier.notify_text(text, with_keyboard=False)
         except Exception:
@@ -232,6 +286,8 @@ class FunPayService:
         if not self._outage_notified:
             return
         self._outage_notified = False
+        with contextlib.suppress(Exception):
+            self.db.set_kv("funpay_outage_notified", None)
         try:
             await self.notifier.notify_text(texts.NOTIFY_FUNPAY_RECOVERED, with_keyboard=False)
         except Exception:

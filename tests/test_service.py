@@ -10,7 +10,7 @@ from funpaybotengine.exceptions import BotUnauthenticatedError
 from funpaybotengine.types import MessageType, SubcategoryType
 
 from app.db import Database
-from app.funpay_service import FunPayService
+from app.funpay_service import FunPayService, _runner_log_action
 from tests.helpers import FakeBot, FakeMessage, FakeNotifier
 
 
@@ -192,6 +192,35 @@ async def test_connection_loss_is_notified_once_until_recovery(config, db) -> No
 
     await service._notify_connection_error(exc)
     assert len(notifier.texts) == 3
+
+
+@pytest.mark.asyncio
+async def test_outage_notification_survives_process_restart(config, db) -> None:
+    service, _, notifier = make_service(config, db)
+    await service._notify_connection_error(BotUnauthenticatedError())
+    assert len(notifier.texts) == 1
+
+    restarted, _, notifier2 = make_service(config, db)
+    assert restarted._outage_notified is True
+    await restarted._notify_connection_error(BotUnauthenticatedError())
+    assert notifier2.texts == []
+
+    await restarted._notify_connection_restored()
+    assert len(notifier2.texts) == 1
+    assert "связь восстановлена" in notifier2.texts[0][0]
+
+    again, _, notifier3 = make_service(config, db)
+    assert again._outage_notified is False
+    await again._notify_connection_error(BotUnauthenticatedError())
+    assert len(notifier3.texts) == 1
+
+
+def test_runner_log_action_detects_outage_and_recovery() -> None:
+    assert _runner_log_action("Failed to collect events. Current attempt: 1. Delay: 1.0.") == "down"
+    assert (
+        _runner_log_action("Connection established. Continuing collecting events.") == "up"
+    )
+    assert _runner_log_action("Some other message") is None
 
 
 @pytest.mark.asyncio
