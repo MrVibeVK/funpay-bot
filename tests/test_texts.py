@@ -26,6 +26,18 @@ def test_default_funpay_texts_fit_funpay_limits() -> None:
         _check_funpay(text)
 
 
+def test_auto_reply_contains_top5_faq_and_fits_one_message() -> None:
+    for question in (
+        "Сколько стоит?",
+        "Сколько ждать?",
+        "Какие версии и клиенты?",
+        "Сколько правок?",
+        "Как установить?",
+    ):
+        assert question in texts.AUTO_REPLY_TEXT
+    assert len(split_for_funpay(texts.AUTO_REPLY_TEXT)) == 1
+
+
 def test_render_handles_placeholders() -> None:
     assert render("Привет, {buyer}! Заказ {order_name}", buyer="A", order_name="B") == (
         "Привет, A! Заказ B"
