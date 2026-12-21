@@ -40,6 +40,50 @@ async def test_auto_reply_is_sent_once_and_messages_are_forwarded(config, db) ->
 
 
 @pytest.mark.asyncio
+async def test_auto_reply_is_not_repeated_after_cooldown(config, db) -> None:
+    config = replace(config, auto_reply_cooldown_seconds=0)
+    service, bot, _ = make_service(config, db)
+
+    await service._handle_message(FakeMessage(101, "Привет"))
+    await service._handle_message(FakeMessage(102, "Ещё вопрос"))
+
+    auto_replies = [text for text in bot.sent_texts() if "автоответчику" in text]
+    assert len(auto_replies) == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_reply_is_not_sent_after_first_command(config, db) -> None:
+    service, bot, _ = make_service(config, db)
+
+    await service._handle_message(FakeMessage(103, "/человек"))
+    await service._handle_message(FakeMessage(104, "Привет"))
+
+    assert not any("автоответчику" in text for text in bot.sent_texts())
+
+
+@pytest.mark.asyncio
+async def test_non_minecraft_chat_is_ignored(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    bot._sales = [SimpleNamespace(buyer="BuyerNick", category_text="Standoff 2, Золото")]
+
+    await service._handle_message(FakeMessage(105, "Привет"))
+
+    assert bot.sent == []
+    assert notifier.texts == []
+
+
+@pytest.mark.asyncio
+async def test_minecraft_chat_is_handled(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    bot._sales = [SimpleNamespace(buyer="BuyerNick", category_text="Minecraft, Услуги")]
+
+    await service._handle_message(FakeMessage(106, "Привет"))
+
+    assert any("автоответчику Артемию" in text for text in bot.sent_texts())
+    assert any("BuyerNick" in text for text, _ in notifier.texts)
+
+
+@pytest.mark.asyncio
 async def test_owner_activity_suppresses_auto_reply(config, db) -> None:
     config = replace(config, auto_reply_cooldown_seconds=0)
     service, bot, _ = make_service(config, db)
@@ -115,6 +159,7 @@ async def test_new_sale_sends_order_instructions(config, db) -> None:
     preview = SimpleNamespace(
         title="Ресурспак 32x",
         counterparty=SimpleNamespace(username="BuyerNick"),
+        category_text="Minecraft, Услуги",
     )
     event = SimpleNamespace(
         message=FakeMessage(
@@ -136,6 +181,33 @@ async def test_new_sale_sends_order_instructions(config, db) -> None:
     assert "BuyerNick" in bot.sent[0]["text"]
     assert "Ресурспак 32x" in bot.sent[0]["text"]
     assert "принят в работу" in bot.sent[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_non_minecraft_sale_is_ignored(config, db) -> None:
+    service, bot, notifier = make_service(config, db)
+    preview = SimpleNamespace(
+        title="Ф6 с мк вк",
+        counterparty=SimpleNamespace(username="BuyerNick"),
+        category_text="PUBG Mobile, Metro Royale",
+    )
+    event = SimpleNamespace(
+        message=FakeMessage(
+            51,
+            None,
+            meta_type=MessageType.NEW_ORDER,
+            sender_id=None,
+            order_id="ORDER-2",
+            buyer_username="BuyerNick",
+            order_desc="Ф6 с мк вк",
+        ),
+        get_order_preview=AsyncMock(return_value=preview),
+    )
+
+    await service._handle_new_sale(event)
+
+    assert notifier.texts == []
+    assert bot.sent == []
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,8 @@ def test_auto_reply_contains_top5_faq_and_fits_one_message() -> None:
         "Как установить?",
     ):
         assert question in texts.AUTO_REPLY_TEXT
+    assert "автоответчику Артемию" in texts.AUTO_REPLY_TEXT
+    assert "MrVibeTT" not in texts.AUTO_REPLY_TEXT
     assert len(split_for_funpay(texts.AUTO_REPLY_TEXT)) == 1
 
 

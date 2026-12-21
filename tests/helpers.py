@@ -64,6 +64,7 @@ class FakeBot:
         self._profile_page = SimpleNamespace(offers=None)
         self.storage = SimpleNamespace(get_categories=self._get_categories)
         self._categories: list[Any] = []
+        self._sales: list[Any] = []
         self._next_message_id = 1000
 
     async def _get_categories(self, *args: Any) -> list[Any]:
@@ -87,6 +88,15 @@ class FakeBot:
             }
         )
         return SimpleNamespace(id=self._next_message_id)
+
+    async def get_sales(self, **kwargs: Any):
+        buyer = kwargs.get("buyer_username_filter")
+        orders = [
+            order
+            for order in self._sales
+            if buyer is None or getattr(order, "buyer", None) == buyer
+        ]
+        return SimpleNamespace(orders=orders, next_order_id=None)
 
     async def get_profile_page(self, user_id: int):
         return self._profile_page

@@ -99,6 +99,8 @@ class FunPayService:
         # владелец не получит повторное сообщение.
         self._outage_notified = self.db.get_kv("funpay_outage_notified") == "1"
         self._missing_key_notified = False
+        # Кэш «этот чат про Minecraft?»: ключ — chat_id, значение — (in_scope, время).
+        self._scope_cache: dict[str, tuple[bool, float]] = {}
 
         if config.funpay_golden_key:
             self._bot = self._create_bot()
@@ -389,6 +391,10 @@ class FunPayService:
             state = self.db.get_chat_state(cid)
 
         buyer = message.sender_username or (state.username if state else None) or "покупатель"
+        first_buyer_message = state is None or state.last_buyer_message_at is None
+        if not await self._chat_in_scope(cid, buyer):
+            logger.info("Чат %s вне Minecraft — сообщение пропущено", cid)
+            return
         preview = message.text or ("🖼 Изображение" if message.image_url else "")
         self.db.record_buyer_message(cid, message.sender_username, preview, now)
 
@@ -403,7 +409,7 @@ class FunPayService:
             return
 
         await self._forward_normal(message, cid, buyer, text)
-        await self._maybe_auto_reply(cid, buyer, now)
+        await self._maybe_auto_reply(cid, buyer, now, first_contact=first_buyer_message)
 
     async def _resolve_is_owner(self, message: Message, state: ChatState | None) -> bool:
         uid = None
@@ -420,6 +426,46 @@ class FunPayService:
         if state is not None and state.last_sender is not None:
             return state.last_sender == "owner"
         return False
+
+    # ------------------------------------------------------------- scope
+    @staticmethod
+    def _is_minecraft_text(text: str | None) -> bool:
+        value = (text or "").casefold()
+        return "minecraft" in value or "майнкрафт" in value
+
+    def _remember_chat_scope(self, cid: str, in_scope: bool) -> None:
+        self._scope_cache[cid] = (in_scope, time.time())
+
+    async def _buyer_scope(self, buyer: str | None) -> bool | None:
+        """Вернуть True/False для известной истории заказов, None — если неизвестно."""
+        if self._bot is None or not buyer or buyer == "покупатель":
+            return None
+        try:
+            batch = await self._bot.get_sales(buyer_username_filter=buyer)
+        except Exception:  # noqa: BLE001
+            logger.exception("Не удалось определить категорию чата покупателя %s", buyer)
+            return None
+        orders = list(getattr(batch, "orders", ()) or ())
+        orders.sort(
+            key=lambda order: getattr(order, "timestamp", 0) or 0,
+            reverse=True,
+        )
+        for order in orders:
+            category_text = (getattr(order, "category_text", "") or "").strip()
+            if category_text:
+                return self._is_minecraft_text(category_text)
+        return None
+
+    async def _chat_in_scope(self, cid: str, buyer: str | None) -> bool:
+        cached = self._scope_cache.get(cid)
+        if cached is not None and time.time() - cached[1] < 300:
+            return cached[0]
+        scope = await self._buyer_scope(buyer)
+        # Если истории заказов нет (например, кастомный запрос), не теряем чат:
+        # считаем его потенциально Minecraft. После первого заказа фильтр уточнится.
+        in_scope = True if scope is None else scope
+        self._remember_chat_scope(cid, in_scope)
+        return in_scope
 
     def _tz_expired(self, state: ChatState, now: float) -> bool:
         last = state.tz_updated_at or state.tz_started_at
@@ -515,15 +561,22 @@ class FunPayService:
         )
         await self._send_typed_text(cid, self.config.tz_done_text)
 
-    async def _maybe_auto_reply(self, cid: str, buyer: str, now: float) -> None:
-        if not self.config.auto_reply_enabled:
+    async def _maybe_auto_reply(
+        self,
+        cid: str,
+        buyer: str,
+        now: float,
+        *,
+        first_contact: bool,
+    ) -> None:
+        # Приветствие — только на первое сообщение покупателя в чате.
+        if not self.config.auto_reply_enabled or not first_contact:
             return
         state = self.db.get_chat_state(cid)
         if state is None or state.tz_mode:
             return
         if state.last_auto_reply_at is not None:
-            if now - state.last_auto_reply_at < self.config.auto_reply_cooldown_seconds:
-                return
+            return
         if state.last_owner_message_at is not None:
             if now - state.last_owner_message_at < self.config.owner_activity_grace_seconds:
                 return
@@ -656,6 +709,7 @@ class FunPayService:
         buyer = message.meta.buyer_username or ""
         order_name = message.meta.order_desc or "Заказ на ресурспак"
         order_id = message.meta.order_id or ""
+        preview = None
         try:
             preview = await event.get_order_preview()
             if preview is not None:
@@ -663,6 +717,19 @@ class FunPayService:
                 buyer = preview.counterparty.username or buyer
         except Exception:
             logger.exception("Не удалось получить данные заказа %s", order_id)
+
+        if preview is not None:
+            category_text = (getattr(preview, "category_text", "") or "").strip()
+            if category_text:
+                in_scope = self._is_minecraft_text(category_text)
+                self._remember_chat_scope(cid, in_scope)
+                if not in_scope:
+                    logger.info(
+                        "Заказ %s вне Minecraft (%s) — пропускаю",
+                        order_id,
+                        category_text,
+                    )
+                    return
 
         if not buyer:
             state = self.db.get_chat_state(cid)
